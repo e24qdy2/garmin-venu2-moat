@@ -850,6 +850,9 @@ async function runSdlcSuite() {
     : null;
 
   try {
+    if (fs.existsSync(researchFeedJsonPath)) {
+      fs.unlinkSync(researchFeedJsonPath);
+    }
     // 18a. Verify shared /api/research-feed is accessible across different SyncKeys
     const feedOwnerRes = await httpRequest("GET", "/api/research-feed?key=VENU2-88");
     const feedGuestRes = await httpRequest("GET", "/api/research-feed?key=V2-ANYUSER99");
@@ -1368,7 +1371,7 @@ async function runSdlcSuite() {
       assert.strictEqual(createTagRes.json.tagEntry.pinned, true);
 
       // Create a post with explicit publishedAt and #quant-breakout tag
-      const initialPublishedAt = "2026-10-29T01:05:00.000Z";
+      const initialPublishedAt = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
       const taggedPostRes = await httpRequest(
         "POST",
         "/api/admin/research-posts",
@@ -2014,6 +2017,121 @@ async function runSdlcSuite() {
         "public/index.html Virtual Watch must render bottom SyncKey bar and SyncKey Setup view"
       );
       console.log("[PASS] 26. Always-At-Bottom Watch SyncKey Bar & First-Run SyncKey Setup (AUTO / Custom Key) verified");
+
+      // 27. Cloudflare Free-Tier Optimization: Worker Lazy Hydration (0 research_feed D1 reads on watch/status/portfolio) + Auto-Prune & D1 Row Compaction
+      {
+        const {
+          compactResearchStoreForStorage,
+          hydrateResearchStoreFromStorage,
+          normalizeResearchPostInput
+        } = require("../lib/researchFeedManager");
+        const nowMs = Date.now();
+        const bloatedStore = {
+          version: 1,
+          policy: { autoArchiveEnabled: true, autoArchiveDays: 21, maxArchivedPosts: 20 },
+          posts: []
+        };
+        for (let i = 0; i < 42; i++) {
+          bloatedStore.posts.push(
+            normalizeResearchPostInput({
+              id: `active_${i}`,
+              symbol: "NVDA",
+              topic: `Active Research Card #${i}`,
+              summary: "Active analysis card retained in full.",
+              status: "PUBLISHED",
+              createdAt: new Date(nowMs - i * 3600 * 1000).toISOString()
+            })
+          );
+        }
+        for (let i = 0; i < 79; i++) {
+          bloatedStore.posts.push(
+            normalizeResearchPostInput({
+              id: `archived_${i}`,
+              symbol: "INTC",
+              topic: `Archived Research Card #${i}`,
+              summary: "Historical archived card subject to cap pruning.",
+              status: "ARCHIVED",
+              createdAt: new Date(nowMs - (30 + i) * 86400 * 1000).toISOString(),
+              archivedAt: new Date(nowMs - i * 3600 * 1000).toISOString()
+            })
+          );
+        }
+        const rawBloatedBytes = Buffer.byteLength(JSON.stringify(bloatedStore));
+        const compacted = compactResearchStoreForStorage(bloatedStore, { nowMs });
+        const rawCompactedBytes = Buffer.byteLength(JSON.stringify(compacted));
+        assert.strictEqual(compacted.posts.length, 62, "Must retain all 42 active + max 20 newest archived posts");
+        assert.ok(compacted.posts.some((p) => p.id === "archived_0"), "Newest archived post must be retained");
+        assert.ok(!compacted.posts.some((p) => p.id === "archived_20"), "Overflow archived posts (>20) must be pruned");
+        assert.ok(rawCompactedBytes < rawBloatedBytes * 0.12, `Compacted D1 row (${rawCompactedBytes}B) must be <12% of bloated size (${rawBloatedBytes}B)`);
+
+        const rehydrated = hydrateResearchStoreFromStorage(compacted, nowMs);
+        assert.strictEqual(rehydrated.posts.length, 62);
+        assert.strictEqual(rehydrated.posts[0].supports.length, 3);
+        assert.ok(rehydrated.posts[0].quant && typeof rehydrated.posts[0].quant.livePrice === "number");
+
+        // Verify Worker lazy hydration does NOT query research_feed on /api/health, /api/device/status, /api/watch, or /api/portfolio
+        const workerMod = await import(`../src/worker.js?lazy=${Date.now()}`);
+        const d1Reads = [];
+        const d1Writes = new Map();
+        d1Writes.set("research_feed", JSON.stringify(bloatedStore));
+        const lazyEnv = {
+          ADMIN_INITIAL_PASSWORD: "TestAdminPass!2026",
+          LICENSE_HMAC_SECRET: "TestSecret2026",
+          DB: {
+            prepare(sql) {
+              return {
+                _args: [],
+                bind(...args) {
+                  this._args = args;
+                  return this;
+                },
+                async first() {
+                  if (sql.includes("FROM kv_store WHERE key = ?")) {
+                    const k = this._args[0];
+                    d1Reads.push(k);
+                    return d1Writes.has(k) ? { value: d1Writes.get(k) } : null;
+                  }
+                  return null;
+                },
+                async run() {
+                  if (sql.includes("INSERT INTO kv_store")) {
+                    d1Writes.set(this._args[0], this._args[1]);
+                  }
+                  return { meta: { changes: 1 } };
+                }
+              };
+            }
+          }
+        };
+
+        await workerMod.default.fetch(new Request("https://moat.readybyte.top/api/health"), lazyEnv, {});
+        assert.strictEqual(d1Reads.length, 0, "/api/health must perform 0 D1 reads");
+
+        const statusR = await workerMod.default.fetch(new Request("https://moat.readybyte.top/api/device/status?key=VENU2-88"), lazyEnv, {});
+        assert.strictEqual(statusR.status, 200);
+        assert.ok(!d1Reads.includes("research_feed"), "/api/device/status must NOT read research_feed from D1");
+
+        const watchR = await workerMod.default.fetch(new Request("https://moat.readybyte.top/api/watch?key=VENU2-88"), lazyEnv, {});
+        assert.strictEqual(watchR.status, 200);
+        assert.ok(!d1Reads.includes("research_feed"), "/api/watch must NOT read research_feed from D1");
+
+        const portR = await workerMod.default.fetch(new Request("https://moat.readybyte.top/api/portfolio?key=VENU2-88"), lazyEnv, {});
+        assert.strictEqual(portR.status, 200);
+        assert.ok(!d1Reads.includes("research_feed"), "/api/portfolio must NOT read research_feed from D1 by default");
+
+        // Now hit /api/research-feed -> must lazily read & auto-compact bloated D1 row in place!
+        const feedR = await workerMod.default.fetch(new Request("https://moat.readybyte.top/api/research-feed?key=VENU2-88"), lazyEnv, {});
+        assert.strictEqual(feedR.status, 200);
+        assert.ok(d1Reads.includes("research_feed"), "/api/research-feed must lazily load research_feed");
+        const savedAfterCompaction = d1Writes.get("research_feed");
+        assert.ok(
+          Buffer.byteLength(savedAfterCompaction) < 150000,
+          `Auto-compacted D1 research_feed row must shrink below 150 KB (got ${Buffer.byteLength(savedAfterCompaction)} bytes, down from ${rawBloatedBytes} bytes)`
+        );
+        console.log(
+          `[PASS] 27. Cloudflare Free-Tier Lazy Hydration & D1 Auto-Prune/Compaction verified (${rawBloatedBytes}B -> ${Buffer.byteLength(savedAfterCompaction)}B)`
+        );
+      }
     } finally {
       if (prevIntEnabled === undefined) delete process.env.WEBMEMO_INTEGRATION_ENABLED;
       else process.env.WEBMEMO_INTEGRATION_ENABLED = prevIntEnabled;

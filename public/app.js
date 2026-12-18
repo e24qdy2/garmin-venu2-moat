@@ -2331,7 +2331,11 @@
           state.profile = normalizeServerPayload(raw);
           state.watchSettings = { ...state.profile.watchSettings };
           state.license = state.profile.license;
-          if (raw.researchFeed) state.researchFeed = raw.researchFeed;
+          if (raw.researchFeed) {
+            state.researchFeed = raw.researchFeed;
+          } else {
+            await loadResearchFeed(state.syncKey, false);
+          }
           applyClientSideSort();
           renderAll();
           showToast('Live Yahoo Finance quotes & Fear/Greed refreshed');

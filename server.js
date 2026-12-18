@@ -37,6 +37,8 @@ const {
 } = require("./lib/webMemoIntegration");
 const {
   buildInitialSeedStore,
+  compactResearchStoreForStorage,
+  hydrateResearchStoreFromStorage,
   buildPublicResearchFeedPayload,
   buildAdminBiAnalytics,
   mutateResearchStore,
@@ -167,16 +169,16 @@ function readResearchStore() {
   try {
     if (!fs.existsSync(RESEARCH_FILE)) {
       const seeded = buildInitialSeedStore();
-      fs.writeFileSync(RESEARCH_FILE, JSON.stringify(seeded, null, 2), "utf8");
+      fs.writeFileSync(RESEARCH_FILE, JSON.stringify(compactResearchStoreForStorage(seeded), null, 2), "utf8");
       return seeded;
     }
     const raw = fs.readFileSync(RESEARCH_FILE, "utf8");
     const parsed = JSON.parse(raw);
     if (parsed && Array.isArray(parsed.posts)) {
-      return parsed;
+      return hydrateResearchStoreFromStorage(parsed);
     }
     const seeded = buildInitialSeedStore();
-    fs.writeFileSync(RESEARCH_FILE, JSON.stringify(seeded, null, 2), "utf8");
+    fs.writeFileSync(RESEARCH_FILE, JSON.stringify(compactResearchStoreForStorage(seeded), null, 2), "utf8");
     return seeded;
   } catch (_) {
     return buildInitialSeedStore();
@@ -184,7 +186,7 @@ function readResearchStore() {
 }
 
 function writeResearchStore(researchStore) {
-  fs.writeFileSync(RESEARCH_FILE, JSON.stringify(researchStore, null, 2), "utf8");
+  fs.writeFileSync(RESEARCH_FILE, JSON.stringify(compactResearchStoreForStorage(researchStore), null, 2), "utf8");
 }
 
 function readHermesNodeState() {
@@ -475,7 +477,8 @@ async function handleRequest(req, res) {
           ownerSyncKey: cfg.allowedAccountKey || "",
           tagFilter: query.tag,
           symbolFilter: query.symbol,
-          includeArchived: query.includeArchived === "1" || query.includeArchived === "true"
+          includeArchived: query.includeArchived === "1" || query.includeArchived === "true",
+          includeLegacyAliases: true
         });
         if (feedPayload.sweep && feedPayload.sweep.dirty) {
           writeResearchStore(researchStore);

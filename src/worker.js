@@ -34,6 +34,8 @@ const {
 } = webMemoIntegrationMod;
 const {
   buildInitialSeedStore,
+  compactResearchStoreForStorage,
+  hydrateResearchStoreFromStorage,
   buildPublicResearchFeedPayload,
   buildAdminBiAnalytics,
   mutateResearchStore,
@@ -50,14 +52,21 @@ const {
 } = hermesNodeMod;
 const { INITIAL_PORTFOLIOS_STORE, INITIAL_LICENSES_STORE } = seedMod;
 
-// In-memory state per Worker isolate, hydrated from D1 or KV if bound, or seeded from INITIAL_*_STORE
+// In-memory state per Worker isolate, lazily hydrated from D1 or KV if bound, or seeded from INITIAL_*_STORE
 let runtimePortfoliosStore = null;
 let runtimeLicensesStore = null;
 let runtimeResearchStore = null;
 let runtimeHermesNodeState = null;
 let runtimeDraftsStore = [];
 let runtimePortfoliosDirty = false;
+let runtimeLicensesDirty = false;
 let runtimeHydrated = false;
+let runtimeD1SchemaReady = false;
+let runtimePortfoliosLastRaw = null;
+let runtimeLicensesLastRaw = null;
+let runtimeResearchLastRaw = null;
+let runtimeHermesLastRaw = null;
+let runtimeResearchNeedsCompaction = false;
 let licenseManagerInstance = null;
 let emailServiceInstance = null;
 
@@ -65,46 +74,63 @@ function deepClone(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
 
-async function ensureStoreHydrated(env) {
-  if (runtimeHydrated && runtimePortfoliosStore && runtimeLicensesStore && runtimeResearchStore && licenseManagerInstance && emailServiceInstance) {
-    return;
-  }
-
-  let loadedPortfolios = null;
-  let loadedLicenses = null;
-  let loadedResearch = null;
-
-  // 1. Try Cloudflare D1 binding (`env.DB`)
+async function ensureD1KvTable(env) {
+  if (runtimeD1SchemaReady) return;
   if (env && env.DB && typeof env.DB.prepare === "function") {
     try {
       await env.DB.prepare(
         "CREATE TABLE IF NOT EXISTS kv_store (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
       ).run();
+      runtimeD1SchemaReady = true;
+    } catch (_) {
+      // Ignore schema check errors
+    }
+  }
+}
+
+async function ensureStoreHydrated(env) {
+  if (runtimeHydrated && runtimePortfoliosStore && runtimeLicensesStore && licenseManagerInstance && emailServiceInstance) {
+    return false;
+  }
+
+  let loadedPortfolios = null;
+  let loadedLicenses = null;
+
+  // 1. Try Cloudflare D1 binding (`env.DB`) — Core stores ONLY (`portfolios` + `licenses`); `research_feed` is lazy-loaded
+  if (env && env.DB && typeof env.DB.prepare === "function") {
+    try {
+      await ensureD1KvTable(env);
       const pRow = await env.DB.prepare("SELECT value FROM kv_store WHERE key = ?").bind("portfolios").first();
       const lRow = await env.DB.prepare("SELECT value FROM kv_store WHERE key = ?").bind("licenses").first();
-      const rRow = await env.DB.prepare("SELECT value FROM kv_store WHERE key = ?").bind("research_feed").first();
-      if (pRow && pRow.value) loadedPortfolios = JSON.parse(pRow.value);
-      if (lRow && lRow.value) loadedLicenses = JSON.parse(lRow.value);
-      if (rRow && rRow.value) loadedResearch = JSON.parse(rRow.value);
+      if (pRow && pRow.value) {
+        loadedPortfolios = JSON.parse(pRow.value);
+        runtimePortfoliosLastRaw = pRow.value;
+      }
+      if (lRow && lRow.value) {
+        loadedLicenses = JSON.parse(lRow.value);
+        runtimeLicensesLastRaw = lRow.value;
+      }
     } catch (_) {
       // Fallback to KV or seed data
     }
   }
 
   // 2. Try Cloudflare KV binding (`env.MOAT_KV`)
-  if ((!loadedPortfolios || !loadedLicenses || !loadedResearch) && env && env.MOAT_KV && typeof env.MOAT_KV.get === "function") {
+  if ((!loadedPortfolios || !loadedLicenses) && env && env.MOAT_KV && typeof env.MOAT_KV.get === "function") {
     try {
       if (!loadedPortfolios) {
         const pRaw = await env.MOAT_KV.get("portfolios");
-        if (pRaw) loadedPortfolios = JSON.parse(pRaw);
+        if (pRaw) {
+          loadedPortfolios = JSON.parse(pRaw);
+          runtimePortfoliosLastRaw = pRaw;
+        }
       }
       if (!loadedLicenses) {
         const lRaw = await env.MOAT_KV.get("licenses");
-        if (lRaw) loadedLicenses = JSON.parse(lRaw);
-      }
-      if (!loadedResearch) {
-        const rRaw = await env.MOAT_KV.get("research_feed");
-        if (rRaw) loadedResearch = JSON.parse(rRaw);
+        if (lRaw) {
+          loadedLicenses = JSON.parse(lRaw);
+          runtimeLicensesLastRaw = lRaw;
+        }
       }
     } catch (_) {
       // Fallback to seed data
@@ -113,7 +139,6 @@ async function ensureStoreHydrated(env) {
 
   runtimePortfoliosStore = loadedPortfolios || deepClone(INITIAL_PORTFOLIOS_STORE);
   runtimeLicensesStore = loadedLicenses || deepClone(INITIAL_LICENSES_STORE);
-  runtimeResearchStore = loadedResearch && Array.isArray(loadedResearch.posts) ? loadedResearch : buildInitialSeedStore();
   if (!runtimeHermesNodeState) {
     runtimeHermesNodeState = createDefaultHermesNodeState();
   }
@@ -138,9 +163,6 @@ async function ensureStoreHydrated(env) {
   if (!loadedLicenses) {
     await persistKey(env, "licenses", runtimeLicensesStore);
   }
-  if (!loadedResearch) {
-    await persistKey(env, "research_feed", runtimeResearchStore);
-  }
 
   const secret =
     (env && env.LICENSE_HMAC_SECRET) ||
@@ -152,6 +174,7 @@ async function ensureStoreHydrated(env) {
     (typeof process !== "undefined" && process.env && process.env.ADMIN_INITIAL_PASSWORD) ||
     "";
 
+  runtimeLicensesDirty = false;
   licenseManagerInstance = new LicenseManager({
     serverless: true,
     memoryDb: runtimeLicensesStore,
@@ -159,6 +182,7 @@ async function ensureStoreHydrated(env) {
     defaultAdminPassword: defaultAdminPassword || undefined,
     onWriteDb: (updatedDb) => {
       runtimeLicensesStore = updatedDb;
+      runtimeLicensesDirty = true;
     }
   });
 
@@ -173,6 +197,7 @@ async function ensureStoreHydrated(env) {
   });
 
   runtimeHydrated = true;
+  return true;
 }
 
 async function refreshPortfoliosFromD1(env) {
@@ -180,7 +205,11 @@ async function refreshPortfoliosFromD1(env) {
     try {
       const pRow = await env.DB.prepare("SELECT value FROM kv_store WHERE key = ?").bind("portfolios").first();
       if (pRow && pRow.value) {
+        if (runtimePortfoliosStore && !runtimePortfoliosDirty && pRow.value === runtimePortfoliosLastRaw) {
+          return;
+        }
         runtimePortfoliosStore = JSON.parse(pRow.value);
+        runtimePortfoliosLastRaw = pRow.value;
       }
     } catch (_) {
       // Keep existing runtimePortfoliosStore on transient read error
@@ -188,22 +217,69 @@ async function refreshPortfoliosFromD1(env) {
   }
 }
 
-async function refreshResearchStoreFromD1(env) {
+async function refreshLicensesFromD1(env) {
   if (env && env.DB && typeof env.DB.prepare === "function") {
     try {
+      const lRow = await env.DB.prepare("SELECT value FROM kv_store WHERE key = ?").bind("licenses").first();
+      if (lRow && lRow.value && lRow.value !== runtimeLicensesLastRaw) {
+        runtimeLicensesStore = JSON.parse(lRow.value);
+        runtimeLicensesLastRaw = lRow.value;
+        if (licenseManagerInstance) {
+          licenseManagerInstance.writeDb(runtimeLicensesStore);
+        }
+      }
+    } catch (_) {
+      // Keep existing runtimeLicensesStore on transient read error
+    }
+  }
+}
+
+async function refreshResearchStoreFromD1(env) {
+  runtimeResearchNeedsCompaction = false;
+  let foundInRemote = false;
+  if (env && env.DB && typeof env.DB.prepare === "function") {
+    try {
+      await ensureD1KvTable(env);
       const rRow = await env.DB.prepare("SELECT value FROM kv_store WHERE key = ?").bind("research_feed").first();
       if (rRow && rRow.value) {
+        foundInRemote = true;
+        if (runtimeResearchStore && rRow.value === runtimeResearchLastRaw) {
+          return;
+        }
         const parsed = JSON.parse(rRow.value);
         if (parsed && Array.isArray(parsed.posts)) {
-          runtimeResearchStore = parsed;
+          runtimeResearchStore = hydrateResearchStoreFromStorage(parsed);
+          runtimeResearchLastRaw = rRow.value;
+          // Auto-compact legacy bloated D1 row (> 250 KB) on next flush
+          if (rRow.value.length > 250000) {
+            runtimeResearchNeedsCompaction = true;
+          }
         }
       }
     } catch (_) {
       // Keep existing runtimeResearchStore on transient read error
     }
   }
+  if (!foundInRemote && !runtimeResearchStore && env && env.MOAT_KV && typeof env.MOAT_KV.get === "function") {
+    try {
+      const rRaw = await env.MOAT_KV.get("research_feed");
+      if (rRaw) {
+        const parsed = JSON.parse(rRaw);
+        if (parsed && Array.isArray(parsed.posts)) {
+          foundInRemote = true;
+          runtimeResearchStore = hydrateResearchStoreFromStorage(parsed);
+          runtimeResearchLastRaw = rRaw;
+        }
+      }
+    } catch (_) {
+      // Ignore KV fallback errors
+    }
+  }
   if (!runtimeResearchStore || !Array.isArray(runtimeResearchStore.posts)) {
     runtimeResearchStore = buildInitialSeedStore();
+    if (!foundInRemote) {
+      await persistKey(env, "research_feed", runtimeResearchStore);
+    }
   }
 }
 
@@ -219,7 +295,11 @@ async function refreshHermesNodeStateFromD1(env) {
     try {
       const hRow = await env.DB.prepare("SELECT value FROM kv_store WHERE key = ?").bind("hermes_node_state_v1").first();
       if (hRow && hRow.value) {
+        if (runtimeHermesNodeState && hRow.value === runtimeHermesLastRaw) {
+          return runtimeHermesNodeState;
+        }
         runtimeHermesNodeState = normalizeHermesNodeState(JSON.parse(hRow.value));
+        runtimeHermesLastRaw = hRow.value;
         return runtimeHermesNodeState;
       }
     } catch (_) {
@@ -240,6 +320,7 @@ function buildIntegrationStore(env) {
     getMemoryPortfolios: () => runtimePortfoliosStore,
     setMemoryPortfolios: (next) => {
       runtimePortfoliosStore = next;
+      runtimePortfoliosLastRaw = null;
     },
     getMemoryDrafts: () => runtimeDraftsStore,
     setMemoryDrafts: (next) => {
@@ -249,10 +330,19 @@ function buildIntegrationStore(env) {
 }
 
 async function persistKey(env, key, valueObj) {
-  const serialized = JSON.stringify(valueObj);
+  const toSerialize = key === "research_feed" ? compactResearchStoreForStorage(valueObj) : valueObj;
+  const serialized = JSON.stringify(toSerialize);
   const now = new Date().toISOString();
+  if (key === "portfolios") runtimePortfoliosLastRaw = serialized;
+  else if (key === "licenses") runtimeLicensesLastRaw = serialized;
+  else if (key === "research_feed") {
+    runtimeResearchLastRaw = serialized;
+    runtimeResearchNeedsCompaction = false;
+  } else if (key === "hermes_node_state_v1") runtimeHermesLastRaw = serialized;
+
   if (env && env.DB && typeof env.DB.prepare === "function") {
     try {
+      await ensureD1KvTable(env);
       await env.DB.prepare(
         "INSERT INTO kv_store (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
       )
@@ -271,10 +361,12 @@ async function persistKey(env, key, valueObj) {
   }
 }
 
-async function flushStores(env, ctx, { includePortfolios = true, includeResearch = false } = {}) {
-  const tasks = [
-    persistKey(env, "licenses", licenseManagerInstance ? licenseManagerInstance.readDb() : runtimeLicensesStore)
-  ];
+async function flushStores(env, ctx, { includePortfolios = true, includeLicenses = true, includeResearch = false } = {}) {
+  const tasks = [];
+  if (includeLicenses) {
+    tasks.push(persistKey(env, "licenses", licenseManagerInstance ? licenseManagerInstance.readDb() : runtimeLicensesStore));
+    runtimeLicensesDirty = false;
+  }
   if (includePortfolios) {
     tasks.unshift(persistKey(env, "portfolios", runtimePortfoliosStore));
   }
@@ -282,6 +374,7 @@ async function flushStores(env, ctx, { includePortfolios = true, includeResearch
     tasks.push(persistKey(env, "research_feed", runtimeResearchStore));
   }
   runtimePortfoliosDirty = false;
+  if (tasks.length === 0) return;
   const promise = Promise.all(tasks);
   if (ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(promise);
@@ -421,8 +514,6 @@ async function parseRequestBody(request) {
 
 export default {
   async fetch(request, env, ctx) {
-    await ensureStoreHydrated(env);
-
     const urlObj = new URL(request.url);
     const pathname = urlObj.pathname;
     const query = Object.fromEntries(urlObj.searchParams.entries());
@@ -453,13 +544,13 @@ export default {
       });
     }
 
-    // 1. HEALTH & COMPATIBLE GARMIN DEVICES API
+    // 1. ZERO-DB FAST PATH: HEALTH, COMPATIBLE DEVICES, QUOTES & STATIC ASSETS (0 D1 reads / <0.5ms CPU)
     if (pathname === "/api/health" && request.method === "GET") {
       return jsonResponse(200, {
         ok: true,
         service: "GarminMoat Portfolio Server",
         runtime: "cloudflare-workers",
-        version: "2.3.0",
+        version: "2.3.1",
         trialDays: TRIAL_DAYS,
         compatibleDevicesCount: COMPATIBLE_GARMIN_DEVICES.length,
         timestamp: new Date().toISOString()
@@ -473,6 +564,92 @@ export default {
         devices: COMPATIBLE_GARMIN_DEVICES
       });
     }
+
+    if (!pathname.startsWith("/api/")) {
+      let assetPath = pathname;
+      if (pathname === "/" || pathname === "/index.html") {
+        assetPath = isAdminSubdomain ? "/admin.html" : "/index.html";
+      } else if (pathname === "/admin" || pathname === "/admin/") {
+        assetPath = "/admin.html";
+      } else if (pathname === "/privacy" || pathname === "/privacy/") {
+        assetPath = "/privacy.html";
+      }
+
+      if (env && env.ASSETS && typeof env.ASSETS.fetch === "function") {
+        const assetUrl = new URL(request.url);
+        assetUrl.pathname = assetPath;
+        const assetReq = new Request(assetUrl.toString(), request);
+        const assetRes = await env.ASSETS.fetch(assetReq);
+        const newHeaders = new Headers(assetRes.headers);
+        for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+          newHeaders.set(k, v);
+        }
+        newHeaders.set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0");
+        newHeaders.set("CDN-Cache-Control", "no-store");
+        newHeaders.set("Cloudflare-CDN-Cache-Control", "no-store");
+        if (assetPath.endsWith(".iq") || assetPath.endsWith(".prg")) {
+          const dlName = assetPath.split("/").pop() || "MoatWatch.iq";
+          newHeaders.set("Content-Type", "application/octet-stream");
+          newHeaders.set("Content-Disposition", `attachment; filename="${dlName}"`);
+        }
+        return new Response(assetRes.body, {
+          status: assetRes.status,
+          headers: newHeaders
+        });
+      }
+
+      return new Response("Not Found", {
+        status: 404,
+        headers: {
+          ...SECURITY_HEADERS,
+          "Content-Type": "text/plain; charset=utf-8"
+        }
+      });
+    }
+
+    if (pathname === "/api/quote" && request.method === "GET") {
+      const symbol = query.symbol || "NVDA";
+      const data = await fetchSymbolMarketData(symbol);
+      return jsonResponse(200, data);
+    }
+
+    if (pathname === "/api/search" && request.method === "GET") {
+      const q = String(query.q || "").trim();
+      if (!q) {
+        return jsonResponse(200, { results: [] });
+      }
+      try {
+        const searchUrl = `https://query2.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(q)}&quotesCount=8&newsCount=0`;
+        const json = await defaultFetchJson(searchUrl);
+        const results = (json.quotes || [])
+          .filter((item) => item.symbol && (item.quoteType === "EQUITY" || item.quoteType === "ETF" || item.quoteType === "CRYPTOCURRENCY" || item.quoteType === "INDEX" || item.quoteType === "MUTUALFUND"))
+          .slice(0, 8)
+          .map((item) => ({
+            symbol: item.symbol,
+            name: item.shortname || item.longname || item.symbol,
+            exchange: item.exchDisp || item.exchange || "",
+            type: item.quoteType || "EQUITY",
+            currency: String(item.symbol).endsWith(".BK") ? "THB" : "USD"
+          }));
+        return jsonResponse(200, { results });
+      } catch (_) {
+        const qUpper = q.toUpperCase();
+        const fallbackMatches = Object.entries(FALLBACK_BASE)
+          .filter(([sym, info]) => sym.includes(qUpper) || info.name.toUpperCase().includes(qUpper))
+          .slice(0, 6)
+          .map(([sym, info]) => ({
+            symbol: sym,
+            name: info.name,
+            exchange: sym.endsWith(".BK") ? "SET" : "NASDAQ/NYSE",
+            type: "EQUITY",
+            currency: info.currency
+          }));
+        return jsonResponse(200, { results: fallbackMatches });
+      }
+    }
+
+    // Lazily hydrate core stores (`portfolios` + `licenses` ONLY; `research_feed` is loaded only on research routes)
+    await ensureStoreHydrated(env);
 
     // 1B. SCOPED WEBMEMO & RESEARCH FEED INTEGRATION API (Hermes Agent + Discord Approval)
     if (
@@ -576,9 +753,10 @@ export default {
             ownerSyncKey: cfg.allowedAccountKey || "",
             tagFilter: query.tag,
             symbolFilter: query.symbol,
-            includeArchived: query.includeArchived === "1" || query.includeArchived === "true"
+            includeArchived: query.includeArchived === "1" || query.includeArchived === "true",
+            includeLegacyAliases: true
           });
-          if (feedPayload.sweep && feedPayload.sweep.dirty) {
+          if ((feedPayload.sweep && feedPayload.sweep.dirty) || runtimeResearchNeedsCompaction) {
             await persistKey(env, "research_feed", runtimeResearchStore);
           }
           return jsonResponse(200, feedPayload);
@@ -713,10 +891,14 @@ export default {
         symbolFilter: query.symbol,
         includeArchived: query.includeArchived === "1" || query.includeArchived === "true"
       });
-      await flushStores(env, ctx, {
-        includePortfolios: runtimePortfoliosDirty,
-        includeResearch: Boolean(feedPayload.sweep && feedPayload.sweep.dirty)
-      });
+      const shouldPersistResearch = Boolean((feedPayload.sweep && feedPayload.sweep.dirty) || runtimeResearchNeedsCompaction);
+      if (runtimePortfoliosDirty || runtimeLicensesDirty || shouldPersistResearch) {
+        await flushStores(env, ctx, {
+          includePortfolios: runtimePortfoliosDirty,
+          includeLicenses: runtimeLicensesDirty,
+          includeResearch: shouldPersistResearch
+        });
+      }
       return jsonResponse(200, feedPayload);
     }
 
@@ -799,10 +981,9 @@ export default {
       }
     }
 
-    // 2. GET FULL ENRICHED PORTFOLIO (For Web App + Simulator)
+    // 2. GET FULL ENRICHED PORTFOLIO (For Web App + Simulator; researchFeed fetched lazily via /api/research-feed to stay well under Workers Free 10ms CPU limit)
     if (pathname === "/api/portfolio" && request.method === "GET") {
       await refreshPortfoliosFromD1(env);
-      await refreshResearchStoreFromD1(env);
       runtimePortfoliosDirty = false;
       const syncKey = query.key || "VENU2-88";
       const profile = getOrCreateProfile(syncKey);
@@ -811,43 +992,58 @@ export default {
         activationKey: query.akey || query.licenseKey,
         watchModel: query.model || query.watchModel
       });
-      const cfg = resolveIntegrationConfig(env);
-      const researchFeed = buildPublicResearchFeedPayload({
-        researchStore: runtimeResearchStore,
-        portfoliosStore: runtimePortfoliosStore,
-        syncKey,
-        ownerSyncKey: cfg.allowedAccountKey || ""
-      });
-      payload.researchFeed = researchFeed;
-      await flushStores(env, ctx, {
-        includePortfolios: runtimePortfoliosDirty,
-        includeResearch: Boolean(researchFeed.sweep && researchFeed.sweep.dirty)
-      });
+      let shouldPersistResearch = false;
+      if (query.includeResearch === "1" || query.includeResearch === "true") {
+        await refreshResearchStoreFromD1(env);
+        const cfg = resolveIntegrationConfig(env);
+        const researchFeed = buildPublicResearchFeedPayload({
+          researchStore: runtimeResearchStore,
+          portfoliosStore: runtimePortfoliosStore,
+          syncKey,
+          ownerSyncKey: cfg.allowedAccountKey || ""
+        });
+        payload.researchFeed = researchFeed;
+        shouldPersistResearch = Boolean((researchFeed.sweep && researchFeed.sweep.dirty) || runtimeResearchNeedsCompaction);
+      }
+      if (runtimePortfoliosDirty || runtimeLicensesDirty || shouldPersistResearch) {
+        await flushStores(env, ctx, {
+          includePortfolios: runtimePortfoliosDirty,
+          includeLicenses: runtimeLicensesDirty,
+          includeResearch: shouldPersistResearch
+        });
+      }
       return jsonResponse(200, payload);
     }
 
     // 2B. POST /api/refresh (Clear cache and return fresh quotes)
     if (pathname === "/api/refresh" && request.method === "POST") {
       await refreshPortfoliosFromD1(env);
-      await refreshResearchStoreFromD1(env);
       runtimePortfoliosDirty = false;
       const body = await parseRequestBody(request).catch(() => ({}));
       const syncKey = (body.syncKey || query.key || "VENU2-88").trim().toUpperCase();
       clearMarketCache();
       const profile = getOrCreateProfile(syncKey);
       const payload = await buildEnrichedPayload(profile);
-      const cfg = resolveIntegrationConfig(env);
-      const researchFeed = buildPublicResearchFeedPayload({
-        researchStore: runtimeResearchStore,
-        portfoliosStore: runtimePortfoliosStore,
-        syncKey,
-        ownerSyncKey: cfg.allowedAccountKey || ""
-      });
-      payload.researchFeed = researchFeed;
-      await flushStores(env, ctx, {
-        includePortfolios: runtimePortfoliosDirty,
-        includeResearch: Boolean(researchFeed.sweep && researchFeed.sweep.dirty)
-      });
+      let shouldPersistResearch = false;
+      if (query.includeResearch === "1" || query.includeResearch === "true" || body.includeResearch === true) {
+        await refreshResearchStoreFromD1(env);
+        const cfg = resolveIntegrationConfig(env);
+        const researchFeed = buildPublicResearchFeedPayload({
+          researchStore: runtimeResearchStore,
+          portfoliosStore: runtimePortfoliosStore,
+          syncKey,
+          ownerSyncKey: cfg.allowedAccountKey || ""
+        });
+        payload.researchFeed = researchFeed;
+        shouldPersistResearch = Boolean((researchFeed.sweep && researchFeed.sweep.dirty) || runtimeResearchNeedsCompaction);
+      }
+      if (runtimePortfoliosDirty || runtimeLicensesDirty || shouldPersistResearch) {
+        await flushStores(env, ctx, {
+          includePortfolios: runtimePortfoliosDirty,
+          includeLicenses: runtimeLicensesDirty,
+          includeResearch: shouldPersistResearch
+        });
+      }
       return jsonResponse(200, payload);
     }
 
@@ -870,7 +1066,12 @@ export default {
         activationKey: query.akey || query.lkey || query.licenseKey,
         watchModel: query.model || query.mdl || query.watchModel
       });
-      await flushStores(env, ctx, { includePortfolios: runtimePortfoliosDirty });
+      if (runtimePortfoliosDirty || runtimeLicensesDirty) {
+        await flushStores(env, ctx, {
+          includePortfolios: runtimePortfoliosDirty,
+          includeLicenses: runtimeLicensesDirty
+        });
+      }
       return jsonResponse(200, payload.watch);
     }
 
@@ -950,49 +1151,6 @@ export default {
         return jsonResponse(200, payload);
       } catch (err) {
         return jsonResponse(400, { error: err.message });
-      }
-    }
-
-    // 5. QUOTE / SYMBOL LOOKUP FOR WEB FORM
-    if (pathname === "/api/quote" && request.method === "GET") {
-      const symbol = query.symbol || "NVDA";
-      const data = await fetchSymbolMarketData(symbol);
-      return jsonResponse(200, data);
-    }
-
-    // 5B. YAHOO FINANCE LIVE TICKER AUTOCOMPLETE SEARCH
-    if (pathname === "/api/search" && request.method === "GET") {
-      const q = String(query.q || "").trim();
-      if (!q) {
-        return jsonResponse(200, { results: [] });
-      }
-      try {
-        const searchUrl = `https://query2.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(q)}&quotesCount=8&newsCount=0`;
-        const json = await defaultFetchJson(searchUrl);
-        const results = (json.quotes || [])
-          .filter((item) => item.symbol && (item.quoteType === "EQUITY" || item.quoteType === "ETF" || item.quoteType === "CRYPTOCURRENCY" || item.quoteType === "INDEX" || item.quoteType === "MUTUALFUND"))
-          .slice(0, 8)
-          .map((item) => ({
-            symbol: item.symbol,
-            name: item.shortname || item.longname || item.symbol,
-            exchange: item.exchDisp || item.exchange || "",
-            type: item.quoteType || "EQUITY",
-            currency: String(item.symbol).endsWith(".BK") ? "THB" : "USD"
-          }));
-        return jsonResponse(200, { results });
-      } catch (_) {
-        const qUpper = q.toUpperCase();
-        const fallbackMatches = Object.entries(FALLBACK_BASE)
-          .filter(([sym, info]) => sym.includes(qUpper) || info.name.toUpperCase().includes(qUpper))
-          .slice(0, 6)
-          .map(([sym, info]) => ({
-            symbol: sym,
-            name: info.name,
-            exchange: sym.endsWith(".BK") ? "SET" : "NASDAQ/NYSE",
-            type: "EQUITY",
-            currency: info.currency
-          }));
-        return jsonResponse(200, { results: fallbackMatches });
       }
     }
 
@@ -1761,45 +1919,6 @@ export default {
       }
     }
 
-    // 8. STATIC FILE SERVING VIA CLOUDFLARE ASSETS BINDING (`env.ASSETS`)
-    let assetPath = pathname;
-    if (pathname === "/" || pathname === "/index.html") {
-      assetPath = isAdminSubdomain ? "/admin.html" : "/index.html";
-    } else if (pathname === "/admin" || pathname === "/admin/") {
-      assetPath = "/admin.html";
-    } else if (pathname === "/privacy" || pathname === "/privacy/") {
-      assetPath = "/privacy.html";
-    }
-
-    if (env && env.ASSETS && typeof env.ASSETS.fetch === "function") {
-      const assetUrl = new URL(request.url);
-      assetUrl.pathname = assetPath;
-      const assetReq = new Request(assetUrl.toString(), request);
-      const assetRes = await env.ASSETS.fetch(assetReq);
-      const newHeaders = new Headers(assetRes.headers);
-      for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
-        newHeaders.set(k, v);
-      }
-      newHeaders.set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0");
-      newHeaders.set("CDN-Cache-Control", "no-store");
-      newHeaders.set("Cloudflare-CDN-Cache-Control", "no-store");
-      if (assetPath.endsWith(".iq") || assetPath.endsWith(".prg")) {
-        const dlName = assetPath.split("/").pop() || "MoatWatch.iq";
-        newHeaders.set("Content-Type", "application/octet-stream");
-        newHeaders.set("Content-Disposition", `attachment; filename="${dlName}"`);
-      }
-      return new Response(assetRes.body, {
-        status: assetRes.status,
-        headers: newHeaders
-      });
-    }
-
-    return new Response("Not Found", {
-      status: 404,
-      headers: {
-        ...SECURITY_HEADERS,
-        "Content-Type": "text/plain; charset=utf-8"
-      }
-    });
+    return jsonResponse(404, { ok: false, error: "API endpoint not found" });
   }
 };
